@@ -26,9 +26,16 @@ function matchKeywords(content: string, keywords: string[]): string[] {
 }
 
 // ─── Twitter/X Collector ───────────────────────────────────────────────────────
-async function collectTwitter(source: Source, keywords: string[]): Promise<CollectedSignal[]> {
+async function collectTwitter(source: Source, keywords: string[], useBlipbird: boolean): Promise<CollectedSignal[]> {
   const config = source.config as Record<string, unknown>;
-  const apiKey = (config.apiKey as string) || process.env["TWITTER_API_KEY"];
+  const apiKey = useBlipbird
+    ? process.env["BLIPBIRD_API_KEY"]?.trim()
+    : (config.apiKey as string) || process.env["TWITTER_API_KEY"];
+
+  if (useBlipbird && !apiKey) {
+    logger.warn({ sourceId: source.id }, "Missing BLIPBIRD_API_KEY for configured X source");
+    return [];
+  }
 
   if (!apiKey) {
     logger.warn({ sourceId: source.id }, "No Twitter API key configured — generating mock data");
@@ -38,19 +45,28 @@ async function collectTwitter(source: Source, keywords: string[]): Promise<Colle
   const signals: CollectedSignal[] = [];
   for (const keyword of keywords.slice(0, 3)) {
     try {
-      const url = `https://api.twitterapi.io/twitter/tweet/advanced_search?query=${encodeURIComponent(keyword)}&queryType=Latest&maxResults=10`;
+      const url = new URL("/twitter/tweet/advanced_search",
+        useBlipbird ? "https://api.blipbird.com" : "https://api.twitterapi.io");
+      url.searchParams.set("query", keyword);
+      url.searchParams.set("queryType", "Latest");
+      if (!useBlipbird) url.searchParams.set("maxResults", "10");
       const response = await fetch(url, {
         headers: { "X-API-Key": apiKey },
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
       });
       if (!response.ok) {
-        logger.warn({ status: response.status, keyword }, "Twitter API request failed");
+        logger.warn({ status: response.status, sourceId: source.id }, "Twitter API request failed");
         continue;
       }
-      const data = await response.json() as { tweets?: Array<{ tweet_id?: string; text?: string; author?: { userName?: string }; url?: string; createdAt?: string }> };
-      const tweets = data.tweets ?? [];
-      for (const tweet of tweets) {
+      const data = await response.json() as { status?: string; tweets?: Array<{ id?: string; tweet_id?: string; text?: string; author?: { userName?: string }; url?: string; createdAt?: string }> };
+      if (data.status === "error" || !Array.isArray(data.tweets)) continue;
+      for (const tweet of data.tweets.slice(0, 10)) {
+        const externalId = tweet.id ?? tweet.tweet_id;
+        if (useBlipbird && (!externalId || !tweet.text?.trim())) continue;
+        if (externalId && signals.some((signal) => signal.externalId === externalId)) continue;
         signals.push({
-          externalId: tweet.tweet_id,
+          externalId,
           content: tweet.text ?? "",
           author: tweet.author?.userName,
           url: tweet.url,
@@ -58,8 +74,8 @@ async function collectTwitter(source: Source, keywords: string[]): Promise<Colle
           matchedKeywords: matchKeywords(tweet.text ?? "", keywords),
         });
       }
-    } catch (err) {
-      logger.error({ err, keyword }, "Error collecting from Twitter");
+    } catch {
+      logger.error({ sourceId: source.id }, "Error collecting from Twitter");
     }
   }
   return signals;
@@ -147,18 +163,30 @@ export async function collectFromSource(source: Source): Promise<number> {
   }
 
   let collected: CollectedSignal[] = [];
-  const engineType = source.config as Record<string, unknown>;
-  const slug = engineType._slug as string | undefined;
+  // Get engine type slug from DB
+  const engineTypeRow = await db.query.engineTypesTable.findFirst({
+    where: (et, { eq }) => eq(et.id, source.engineTypeId),
+  });
+
+  // Only the server operator can opt a specific source into paid X reads.
+  const useBlipbird = process.env["BLIPBIRD_SOURCE_ID"] === String(source.id);
+  const config = source.config as Record<string, unknown>;
+  const slug = useBlipbird ? engineTypeRow?.slug : config._slug;
+  if (useBlipbird && slug !== "twitter" && slug !== "x") {
+    logger.warn({ sourceId: source.id }, "BLIPBIRD_SOURCE_ID must refer to an X source");
+    return 0;
+  }
 
   try {
     if (slug === "twitter" || slug === "x") {
-      collected = await collectTwitter(source, keywords);
+      collected = await collectTwitter(source, keywords, useBlipbird);
     } else if (slug === "reddit") {
       collected = await collectReddit(source, keywords);
     } else {
       collected = await collectWebScraper(source, keywords);
     }
   } catch (err) {
+    if (useBlipbird) throw err;
     logger.error({ err, sourceId: source.id }, "Collection error, falling back to mock");
     collected = generateMockSignals("unknown", keywords, 2);
   }
@@ -172,11 +200,6 @@ export async function collectFromSource(source: Source): Promise<number> {
   const toInsert = collected.filter((s) => !s.externalId || !existingIds.has(s.externalId));
 
   if (toInsert.length === 0) return 0;
-
-  // Get engine type slug from DB
-  const engineTypeRow = await db.query.engineTypesTable.findFirst({
-    where: (et, { eq }) => eq(et.id, source.engineTypeId),
-  });
 
   await db.insert(signalsTable).values(
     toInsert.map((s) => ({

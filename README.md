@@ -280,6 +280,17 @@ PORT=5000
 VITE_API_URL=http://localhost:5000/api
 ```
 
+#### Optional X collection for one source
+
+TwitterAPI.io has shut down. To use Blipbird, set `BLIPBIRD_SOURCE_ID` to
+the numeric ID of a source with engine slug `twitter` or `x`, set
+`BLIPBIRD_API_KEY` on the API server and restart it. Keep the key out of
+the source JSON and browser. Only enable this for keywords approved for
+sharing with the provider. Each trigger sends up to three project keywords,
+one paid search page each. The collector keeps at most ten posts per
+keyword locally. Missing credentials or failed reads produce no simulated
+records for that source. Remove both variables and restart to revert.
+
 ### Database Schema
 
 Managed by Drizzle ORM with migrations in `lib/db/src/schema/`:
